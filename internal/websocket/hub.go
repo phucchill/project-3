@@ -55,6 +55,7 @@ type Room struct {
 	Progress    float64
 	LastUpdated time.Time
 	CloseTimer  *time.Timer
+	KTV         *KTVState // ← KTV state
 }
 
 func (r *Room) CurrentProgress() float64 {
@@ -88,7 +89,6 @@ func (r *Room) isHost(userID string) bool {
 	return r.HostID == userID
 }
 
-
 type RoomState struct {
 	RoomID       string        `json:"roomId"`
 	RoomType     string        `json:"roomType"`
@@ -108,10 +108,15 @@ type Hub struct {
 	Broadcast   chan Message
 	MessageRepo *repository.MessageRepo
 	RoomRepo    *repository.RoomRepo
+	KTVRepo     *repository.KTVRepo // ← KTV repo
 	mu          sync.RWMutex
 }
 
-func NewHub(messageRepo *repository.MessageRepo, roomRepo *repository.RoomRepo) *Hub {
+func NewHub(
+	messageRepo *repository.MessageRepo,
+	roomRepo *repository.RoomRepo,
+	ktvRepo *repository.KTVRepo, // ← tham số mới
+) *Hub {
 	return &Hub{
 		Rooms:       make(map[string]*Room),
 		Register:    make(chan *Client, 256),
@@ -119,6 +124,7 @@ func NewHub(messageRepo *repository.MessageRepo, roomRepo *repository.RoomRepo) 
 		Broadcast:   make(chan Message, 512),
 		MessageRepo: messageRepo,
 		RoomRepo:    roomRepo,
+		KTVRepo:     ktvRepo,
 	}
 }
 
@@ -183,6 +189,7 @@ func (h *Hub) handleRegister(client *Client) {
 			Progress:    0,
 			LastUpdated: time.Now(),
 			CloseTimer:  nil,
+			KTV:         &KTVState{}, // ← khởi tạo KTV state
 		}
 
 		h.Rooms[client.RoomID] = room
@@ -303,6 +310,13 @@ func (h *Hub) handleBroadcast(msg Message) {
 		return
 	}
 
+	// ── KTV: delegate toàn bộ sang ktv_handler.go ──
+	if IsKTVMessage(msg.Type) {
+		h.mu.Unlock()
+		h.handleKTVMessage(room, msg)
+		return
+	}
+
 	if hostOnlyMessages[msg.Type] && !room.isHost(msg.SenderID) {
 		h.sendErrorLocked(room, msg.SenderID, "Chỉ host mới được thực hiện thao tác này")
 		h.mu.Unlock()
@@ -370,7 +384,6 @@ func (h *Hub) handleBroadcast(msg Message) {
 	h.broadcastToRoom(msg.RoomID, msg, msg.SenderID)
 }
 
-// 1. Thêm hàm sendRoomStateToClient định danh gửi trực tiếp cho một Client duy nhất
 func (h *Hub) sendRoomStateToClient(room *Room, client *Client) {
 	state := RoomState{
 		RoomID:       room.ID,
@@ -398,7 +411,6 @@ func (h *Hub) sendRoomStateToClient(room *Room, client *Client) {
 	}
 }
 
-// 2. Sửa hàm handleJoinApproveLocked cập nhật tức thì trạng thái phòng cho User mới được duyệt
 func (h *Hub) handleJoinApproveLocked(room *Room, msg Message) {
 	var p struct {
 		UserID string `json:"userId"`
@@ -424,14 +436,13 @@ func (h *Hub) handleJoinApproveLocked(room *Room, msg Message) {
 	}
 
 	delete(room.Pending, p.UserID)
-	h.removeOldClientLocked(room, client) // Bảo vệ chống double-session trước khi đưa vào map Clients chính thức
+	h.removeOldClientLocked(room, client)
 	room.Clients[client] = true
 
 	h.sendDirect(client, "JOIN_APPROVED", map[string]string{
 		"message": "Host đã chấp nhận bạn vào phòng",
 	})
 
-	// Bắn trực tiếp dữ liệu bài hát, progress hiện tại về riêng cho client này ngay lập tức
 	h.sendRoomStateToClient(room, client)
 }
 

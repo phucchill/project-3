@@ -27,11 +27,10 @@ func main() {
 	database := mongoClient.Database(cfg.MongoDB)
 
 	messageRepo := repository.NewMessageRepo(database)
-	roomRepo := repository.NewRoomRepo(database)
+	roomRepo    := repository.NewRoomRepo(database)
+	ktvRepo     := repository.NewKTVRepo(database) // ← KTV repo
 
-	// Đã cập nhật truyền thêm roomRepo vào hàm khởi tạo Hub
-	hub := ws.NewHub(messageRepo, roomRepo)
-	
+	hub := ws.NewHub(messageRepo, roomRepo, ktvRepo) // ← truyền ktvRepo
 	go hub.Run()
 
 	roomHandler := handlers.NewRoomHandler(roomRepo, messageRepo)
@@ -107,7 +106,6 @@ func main() {
 		http.NotFound(w, r)
 	})
 
-	// Bọc multiplexer bằng middleware CORS toàn cục
 	handler := corsMiddleware(cfg.AllowOrigin, mux)
 
 	srv := &http.Server{

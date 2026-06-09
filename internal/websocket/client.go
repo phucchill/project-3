@@ -9,23 +9,47 @@ import (
 )
 
 const (
-	writeWait      = 5 * time.Second
-	pongWait       = 30 * time.Second
-	pingPeriod     = (pongWait * 8) / 10
-	maxMessageSize = 4 * 1024
-	sendBufferSize = 64
+	writeWait      = 10 * time.Second
+	pongWait       = 60 * time.Second
+	pingPeriod     = (pongWait * 8) / 10 // 48s
+	maxMessageSize = 8 * 1024
+	sendBufferSize = 256
 )
 
 // allowedTypes là tập message type FE được phép gửi lên server.
-// Việc kiểm tra quyền host/user được thực hiện ở Hub, không phải ở đây.
+// Kiểm tra quyền host/user được thực hiện ở Hub, không phải ở đây.
 var allowedTypes = map[string]bool{
-	"SYNC_PLAY":     true, // chỉ host — Hub sẽ từ chối nếu không phải host
+	// ── Music sync ──
+	"SYNC_PLAY":     true,
 	"SYNC_PAUSE":    true,
 	"SYNC_SEEK":     true,
 	"SYNC_PROGRESS": true,
-	"CHAT":          true, // tất cả user đều được chat
-	"JOIN_APPROVE":  true, // Thêm cho tính năng phê duyệt tham gia phòng
-	"JOIN_REJECT":   true, // Thêm cho tính năng từ chối tham gia phòng
+
+	// ── Chat ──
+	"CHAT": true,
+
+	// ── Room approval ──
+	"JOIN_APPROVE": true,
+	"JOIN_REJECT":  true,
+
+	// ── KTV: Song queue ──
+	"SONG_QUEUE_ADD":    true,
+	"SONG_QUEUE_REMOVE": true,
+	"SONG_QUEUE_NEXT":   true,
+
+	// ── KTV: Mic ──
+	"MIC_REQUEST": true,
+	"MIC_APPROVE": true,
+	"MIC_REJECT":  true,
+	"MIC_RELEASE": true,
+
+	// ── KTV: Gift ──
+	"GIFT_SEND": true,
+
+	// ── KTV: PK ──
+	"PK_CHALLENGE": true,
+	"PK_VOTE":      true,
+	"PK_END":       true,
 }
 
 type Client struct {
@@ -35,13 +59,10 @@ type Client struct {
 	UserID   string
 	UserName string
 	RoomID   string
-
-	// 1. Thêm 2 field RoomType và Privacy vào struct Client
 	RoomType string
 	Privacy  string
 }
 
-// NewClient khởi tạo một Client mới với đầy đủ thông tin phòng
 func NewClient(hub *Hub, conn *websocket.Conn, userID, userName, roomID, roomType, privacy string) *Client {
 	return &Client{
 		Hub:      hub,
@@ -55,19 +76,20 @@ func NewClient(hub *Hub, conn *websocket.Conn, userID, userName, roomID, roomTyp
 	}
 }
 
-// ReadPump đọc message từ WebSocket connection và đẩy vào Hub.Broadcast
+// ReadPump đọc message từ WebSocket và đẩy vào Hub.Broadcast
 func (c *Client) ReadPump() {
 	defer func() {
 		c.Hub.Unregister <- c
 		c.Conn.Close()
-		log.Printf("[Client] ReadPump kết thúc: userID=%s", c.UserID)
+		log.Printf("[Client] ReadPump kết thúc: userID=%s roomID=%s", c.UserID, c.RoomID)
 	}()
 
 	c.Conn.SetReadLimit(maxMessageSize)
 	_ = c.Conn.SetReadDeadline(time.Now().Add(pongWait))
 
 	c.Conn.SetPongHandler(func(string) error {
-		return c.Conn.SetReadDeadline(time.Now().Add(pongWait))
+		_ = c.Conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
 	})
 
 	for {
@@ -93,14 +115,14 @@ func (c *Client) ReadPump() {
 		msg.RoomID = c.RoomID
 
 		if !allowedTypes[msg.Type] {
-			log.Printf("[Client] Type không hợp lệ từ %s: %q", c.UserID, msg.Type)
+			log.Printf("[Client] Type không được phép từ %s: %q", c.UserID, msg.Type)
 			continue
 		}
 
 		select {
 		case c.Hub.Broadcast <- msg:
 		default:
-			log.Printf("[Client] Broadcast channel đầy, drop message từ %s", c.UserID)
+			log.Printf("[Client] Broadcast channel đầy, drop message từ %s type=%s", c.UserID, msg.Type)
 		}
 	}
 }
@@ -112,7 +134,7 @@ func (c *Client) WritePump() {
 	defer func() {
 		ticker.Stop()
 		c.Conn.Close()
-		log.Printf("[Client] WritePump kết thúc: userID=%s", c.UserID)
+		log.Printf("[Client] WritePump kết thúc: userID=%s roomID=%s", c.UserID, c.RoomID)
 	}()
 
 	for {
@@ -132,7 +154,7 @@ func (c *Client) WritePump() {
 
 			_, _ = w.Write(payload)
 
-			// Gộp các message đang chờ trong buffer vào cùng 1 frame (tối ưu network)
+			// Gộp các message đang chờ trong buffer vào cùng 1 frame
 			pending := len(c.Send)
 			for i := 0; i < pending; i++ {
 				_, _ = w.Write([]byte("\n"))
@@ -146,6 +168,7 @@ func (c *Client) WritePump() {
 		case <-ticker.C:
 			_ = c.Conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				log.Printf("[Client] Ping thất bại userID=%s: %v", c.UserID, err)
 				return
 			}
 		}
