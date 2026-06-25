@@ -20,6 +20,7 @@ var hostOnlyMessages = map[string]bool{
 	"SYNC_PROGRESS": true,
 	"JOIN_APPROVE":  true,
 	"JOIN_REJECT":   true,
+	"END_ROOM":      true, // ← chỉ host được kết thúc phòng
 }
 
 type Message struct {
@@ -37,9 +38,10 @@ type SyncPayload struct {
 }
 
 type Participant struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	IsHost bool   `json:"isHost"`
+	ID     string     `json:"id"`
+	Name   string     `json:"name"`
+	IsHost bool       `json:"isHost"`
+	Role   model.Role `json:"role"`
 }
 
 type Room struct {
@@ -55,7 +57,8 @@ type Room struct {
 	Progress    float64
 	LastUpdated time.Time
 	CloseTimer  *time.Timer
-	KTV         *KTVState // ← KTV state
+	KTV         *KTVState   // ← KTV state
+	Queue       *QueueState // ← Danh sách chờ bài hát của Music Room
 }
 
 func (r *Room) CurrentProgress() float64 {
@@ -79,6 +82,7 @@ func (r *Room) Participants() []Participant {
 			ID:     c.UserID,
 			Name:   c.UserName,
 			IsHost: c.UserID == r.HostID,
+			Role:   c.Role,
 		})
 	}
 
@@ -87,6 +91,15 @@ func (r *Room) Participants() []Participant {
 
 func (r *Room) isHost(userID string) bool {
 	return r.HostID == userID
+}
+
+// QueueSongs trả về danh sách bài hát trong hàng chờ — nil-safe dù room.Queue
+// chưa được khởi tạo (phòng tạo từ trước khi có tính năng này).
+func (r *Room) QueueSongs() []QueueSong {
+	if r.Queue == nil {
+		return []QueueSong{}
+	}
+	return r.Queue.List()
 }
 
 type RoomState struct {
@@ -99,6 +112,11 @@ type RoomState struct {
 	IsPlaying    bool          `json:"isPlaying"`
 	Progress     float64       `json:"progress"`
 	Participants []Participant `json:"participants"`
+
+	ActiveMicUID string             `json:"activeMicUid"`
+	MicRequests  []model.MicRequest `json:"micRequests"`
+
+	QueueSongs []QueueSong `json:"queueSongs"`
 }
 
 type Hub struct {
@@ -189,7 +207,8 @@ func (h *Hub) handleRegister(client *Client) {
 			Progress:    0,
 			LastUpdated: time.Now(),
 			CloseTimer:  nil,
-			KTV:         &KTVState{}, // ← khởi tạo KTV state
+			KTV:         &KTVState{},   // ← khởi tạo KTV state
+			Queue:       &QueueState{}, // ← khởi tạo hàng chờ bài hát
 		}
 
 		h.Rooms[client.RoomID] = room
@@ -317,6 +336,13 @@ func (h *Hub) handleBroadcast(msg Message) {
 		return
 	}
 
+	// ── Danh sách chờ bài hát (Music Room): delegate sang queue_handler.go ──
+	if IsQueueMessage(msg.Type) {
+		h.mu.Unlock()
+		h.handleQueueMessage(room, msg)
+		return
+	}
+
 	if hostOnlyMessages[msg.Type] && !room.isHost(msg.SenderID) {
 		h.sendErrorLocked(room, msg.SenderID, "Chỉ host mới được thực hiện thao tác này")
 		h.mu.Unlock()
@@ -329,6 +355,20 @@ func (h *Hub) handleBroadcast(msg Message) {
 
 	case "JOIN_REJECT":
 		h.handleJoinRejectLocked(room, msg)
+
+	case "LEAVE_ROOM":
+		// Không cần đổi state phòng ở đây. Phía client (useRoomSocket.ts ->
+		// leaveRoom()) tự đóng kết nối WS ngay sau khi gửi message này, nên
+		// ReadPump của client sẽ nhận lỗi và đẩy client vào h.Unregister.
+		// handleUnregister (ở trên) đã lo sẵn việc xóa client khỏi room,
+		// gán host mới nếu cần, và broadcast ROOM_STATE mới cho người còn lại.
+		// Case này chỉ để chặn message không bị rơi vào nhánh broadcast
+		// nguyên văn ở cuối hàm.
+
+	case "END_ROOM":
+		// Quyền hạn (chỉ host) đã được kiểm tra ở hostOnlyMessages phía trên.
+		// Xử lý thật sự (broadcast ROOM_ENDED + dọn phòng) nằm ở hàm endRoom,
+		// được gọi sau khi unlock — vì nó cần tự lock/unlock lại nhiều lần.
 
 	case "SYNC_PLAY":
 		var p SyncPayload
@@ -381,7 +421,78 @@ func (h *Hub) handleBroadcast(msg Message) {
 		return
 	}
 
+	// Client tự đóng WS ngay sau khi gửi LEAVE_ROOM — không cần server làm
+	// gì thêm, handleUnregister sẽ broadcast ROOM_STATE mới khi client đó
+	// thực sự rời (xem comment ở case "LEAVE_ROOM" phía trên).
+	if msg.Type == "LEAVE_ROOM" {
+		return
+	}
+
+	// Host kết thúc phòng: broadcast ROOM_ENDED cho tất cả, dọn phòng + DB.
+	if msg.Type == "END_ROOM" {
+		h.endRoom(msg.RoomID, "Phòng đã được host kết thúc")
+		return
+	}
+
 	h.broadcastToRoom(msg.RoomID, msg, msg.SenderID)
+}
+
+// endRoom đóng phòng NGAY khi host chủ động kết thúc (message END_ROOM).
+// Khác với closeRoomIfEmpty (chờ 5s phòng trống mới đóng), hàm này:
+//  1. Broadcast "ROOM_ENDED" cho TẤT CẢ client còn lại trong phòng — phía
+//     client (useRoomSocket.ts, case "ROOM_ENDED") sẽ tự đóng WS và điều
+//     hướng người dùng về trang chủ.
+//  2. Đóng Send channel của từng client để WritePump của họ thoát gọn gàng.
+//  3. Xóa phòng khỏi h.Rooms, đánh dấu đã đóng trong MongoDB, xóa lịch sử chat.
+//
+// Lưu ý: phải broadcast TRƯỚC khi xóa phòng khỏi h.Rooms, vì broadcastToRoom
+// cần tìm phòng trong map đó để lấy danh sách client — xóa trước sẽ làm
+// ROOM_ENDED không gửi được cho ai cả.
+func (h *Hub) endRoom(roomID string, reason string) {
+	h.mu.Lock()
+	room, exists := h.Rooms[roomID]
+	if !exists {
+		h.mu.Unlock()
+		return
+	}
+
+	if room.CloseTimer != nil {
+		room.CloseTimer.Stop()
+		room.CloseTimer = nil
+	}
+	h.mu.Unlock()
+
+	h.broadcastToRoom(roomID, Message{
+		Type:      "ROOM_ENDED",
+		RoomID:    roomID,
+		SenderID:  "server",
+		Timestamp: nowMs(),
+		Payload: mustMarshal(map[string]string{
+			"message": reason,
+		}),
+	}, "")
+
+	h.mu.Lock()
+	for c := range room.Clients {
+		close(c.Send)
+	}
+	delete(h.Rooms, roomID)
+	h.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if h.RoomRepo != nil {
+		if err := h.RoomRepo.MarkClosed(ctx, roomID); err != nil {
+			log.Printf("[Hub] MarkClosed (END_ROOM) phòng %s lỗi: %v", roomID, err)
+		} else {
+			log.Printf("[Hub] Host đã kết thúc phòng %s", roomID)
+		}
+	}
+
+	if h.MessageRepo != nil {
+		h.deleteRoomMessages(roomID)
+	}
 }
 
 func (h *Hub) sendRoomStateToClient(room *Room, client *Client) {
@@ -395,6 +506,11 @@ func (h *Hub) sendRoomStateToClient(room *Room, client *Client) {
 		IsPlaying:    room.IsPlaying,
 		Progress:     room.CurrentProgress(),
 		Participants: room.Participants(),
+
+		ActiveMicUID: room.KTV.ActiveMicUID,
+		MicRequests:  room.KTV.GetMicRequests(),
+
+		QueueSongs: room.QueueSongs(),
 	}
 
 	msg := Message{
@@ -560,6 +676,11 @@ func (h *Hub) broadcastRoomState(roomID string) {
 		IsPlaying:    room.IsPlaying,
 		Progress:     room.CurrentProgress(),
 		Participants: room.Participants(),
+
+		ActiveMicUID: room.KTV.ActiveMicUID,
+		MicRequests:  room.KTV.GetMicRequests(),
+
+		QueueSongs: room.QueueSongs(),
 	}
 
 	h.mu.RUnlock()
@@ -710,4 +831,27 @@ func mustMarshal(v any) []byte {
 		return []byte("{}")
 	}
 	return b
+}
+
+// setClientRole cập nhật role cho một client trong phòng (thread-safe)
+func (h *Hub) setClientRole(room *Room, userID string, role model.Role) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range room.Clients {
+		if c.UserID == userID {
+			c.Role = role
+			return
+		}
+	}
+}
+
+// broadcastRoleUpdate thông báo thay đổi role cho toàn phòng
+func (h *Hub) broadcastRoleUpdate(roomID, userID string, role model.Role) {
+	h.broadcastToRoom(roomID, Message{
+		Type:      "ROLE_UPDATE",
+		RoomID:    roomID,
+		SenderID:  "server",
+		Timestamp: nowMs(),
+		Payload:   mustMarshal(map[string]interface{}{"userId": userID, "role": role}),
+	}, "")
 }

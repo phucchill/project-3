@@ -9,8 +9,6 @@ import (
 	model "music-room/internal/models"
 )
 
-// ktvMessages là tập hợp các message type thuộc về KTV.
-// Dùng để phân luồng từ handleBroadcast trong hub.go.
 var ktvMessages = map[string]bool{
 	"SONG_QUEUE_ADD":    true,
 	"SONG_QUEUE_REMOVE": true,
@@ -23,9 +21,10 @@ var ktvMessages = map[string]bool{
 	"PK_CHALLENGE":      true,
 	"PK_VOTE":           true,
 	"PK_END":            true,
+	"PK_SCORE_UPDATE":   true,
 }
 
-// ktvHostOnlyMessages là KTV messages chỉ host mới được gửi.
+// Host-only KTV actions
 var ktvHostOnlyMessages = map[string]bool{
 	"SONG_QUEUE_REMOVE": true,
 	"SONG_QUEUE_NEXT":   true,
@@ -33,15 +32,11 @@ var ktvHostOnlyMessages = map[string]bool{
 	"MIC_REJECT":        true,
 }
 
-// IsKTVMessage kiểm tra message có thuộc về KTV không.
 func IsKTVMessage(msgType string) bool {
 	return ktvMessages[msgType]
 }
 
-// handleKTVMessage xử lý toàn bộ logic KTV.
-// Được gọi từ Hub.handleBroadcast sau khi lock đã được giải phóng.
 func (h *Hub) handleKTVMessage(room *Room, msg Message) {
-	// Kiểm tra quyền host-only
 	if ktvHostOnlyMessages[msg.Type] && !room.isHost(msg.SenderID) {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Chỉ host mới được thực hiện thao tác này")
@@ -58,34 +53,24 @@ func (h *Hub) handleKTVMessage(room *Room, msg Message) {
 	switch msg.Type {
 	case "SONG_QUEUE_ADD":
 		h.handleSongQueueAdd(room, msg, payload)
-
 	case "SONG_QUEUE_REMOVE":
 		h.handleSongQueueRemove(room, msg, payload)
-
 	case "SONG_QUEUE_NEXT":
 		h.handleSongQueueNext(room, msg)
-
 	case "MIC_REQUEST":
 		h.handleMicRequest(room, msg, payload)
-
 	case "MIC_APPROVE":
 		h.handleMicApprove(room, msg, payload)
-
 	case "MIC_REJECT":
 		h.handleMicReject(room, msg, payload)
-
 	case "MIC_RELEASE":
 		h.handleMicRelease(room, msg)
-
 	case "GIFT_SEND":
 		h.handleGiftSend(room, msg, payload)
-
 	case "PK_CHALLENGE":
 		h.handlePKChallenge(room, msg, payload)
-
 	case "PK_VOTE":
 		h.handlePKVote(room, msg, payload)
-
 	case "PK_END":
 		h.handlePKEnd(room, msg)
 	}
@@ -103,38 +88,28 @@ func (h *Hub) handleSongQueueAdd(room *Room, msg Message, payload map[string]int
 		RequestedByName: strVal(payload["requestedByName"]),
 		AddedAt:         time.Now(),
 	}
-
 	if item.ID == "" || item.Title == "" {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Thiếu thông tin bài hát")
 		h.mu.Unlock()
 		return
 	}
-
 	if !room.KTV.AddSong(item) {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Bài hát đã có trong hàng đợi")
 		h.mu.Unlock()
 		return
 	}
-
-	log.Printf("[KTV] %s thêm bài '%s' vào phòng %s", msg.SenderID, item.Title, msg.RoomID)
-
-	// Broadcast queue mới cho toàn phòng
+	log.Printf("[KTV] %s thêm bài '%s' phòng %s", msg.SenderID, item.Title, msg.RoomID)
 	h.broadcastQueueUpdate(room)
 }
 
 func (h *Hub) handleSongQueueRemove(room *Room, msg Message, payload map[string]interface{}) {
 	id := strVal(payload["id"])
-	if id == "" {
+	if id == "" || !room.KTV.RemoveSong(id) {
 		return
 	}
-
-	if !room.KTV.RemoveSong(id) {
-		return
-	}
-
-	log.Printf("[KTV] Host xóa bài id=%s khỏi phòng %s", id, msg.RoomID)
+	log.Printf("[KTV] Xóa bài id=%s phòng %s", id, msg.RoomID)
 	h.broadcastQueueUpdate(room)
 }
 
@@ -146,8 +121,6 @@ func (h *Hub) handleSongQueueNext(room *Room, msg Message) {
 		h.mu.Unlock()
 		return
 	}
-
-	// Cập nhật current song của phòng
 	h.mu.Lock()
 	room.CurrentSong = next.SongURL
 	room.IsPlaying = true
@@ -155,37 +128,21 @@ func (h *Hub) handleSongQueueNext(room *Room, msg Message) {
 	room.LastUpdated = time.Now()
 	h.mu.Unlock()
 
-	// Phát bài mới cho toàn phòng
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "SYNC_PLAY",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
+		Type: "SYNC_PLAY", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
 		Payload: mustMarshal(map[string]interface{}{
-			"songId":    next.SongURL,
-			"progress":  0,
-			"isPlaying": true,
-			"songTitle": next.Title,
-			"songArtist": next.Artist,
+			"songId": next.SongURL, "progress": 0, "isPlaying": true,
+			"songTitle": next.Title, "songArtist": next.Artist,
 		}),
 	}, "")
-
-	// Cập nhật queue còn lại
 	h.broadcastQueueUpdate(room)
-
-	log.Printf("[KTV] Phát bài tiếp theo '%s' phòng %s", next.Title, msg.RoomID)
+	log.Printf("[KTV] Phát bài '%s' phòng %s", next.Title, msg.RoomID)
 }
 
-// broadcastQueueUpdate gửi danh sách queue hiện tại cho toàn phòng.
 func (h *Hub) broadcastQueueUpdate(room *Room) {
-	queue := room.KTV.GetQueue()
-
 	h.broadcastToRoom(room.ID, Message{
-		Type:      "SONG_QUEUE_UPDATE",
-		RoomID:    room.ID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
-		Payload:   mustMarshal(map[string]interface{}{"queue": queue}),
+		Type: "SONG_QUEUE_UPDATE", RoomID: room.ID, SenderID: "server", Timestamp: nowMs(),
+		Payload: mustMarshal(map[string]interface{}{"queue": room.KTV.GetQueue()}),
 	}, "")
 }
 
@@ -197,25 +154,19 @@ func (h *Hub) handleMicRequest(room *Room, msg Message, payload map[string]inter
 		UserName:    strVal(payload["userName"]),
 		RequestedAt: time.Now(),
 	}
-
 	if req.UserID == "" {
 		req.UserID = msg.SenderID
 	}
-
 	if !room.KTV.AddMicRequest(req) {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Bạn đã có yêu cầu mic đang chờ hoặc đang giữ mic")
 		h.mu.Unlock()
 		return
 	}
-
-	log.Printf("[KTV] %s (%s) xin mic phòng %s", req.UserID, req.UserName, msg.RoomID)
-
-	// Chỉ thông báo cho host
+	log.Printf("[KTV] %s xin mic phòng %s", req.UserID, msg.RoomID)
 	h.mu.RLock()
 	h.notifyHostLocked(room, "MIC_REQUEST", map[string]interface{}{
-		"userId":      req.UserID,
-		"userName":    req.UserName,
+		"userId": req.UserID, "userName": req.UserName,
 		"requestedAt": req.RequestedAt.UnixMilli(),
 	})
 	h.mu.RUnlock()
@@ -224,27 +175,21 @@ func (h *Hub) handleMicRequest(room *Room, msg Message, payload map[string]inter
 func (h *Hub) handleMicApprove(room *Room, msg Message, payload map[string]interface{}) {
 	userID := strVal(payload["userId"])
 	userName := strVal(payload["userName"])
-
 	if userID == "" {
 		return
 	}
-
 	if !room.KTV.ApproveMic(userID, userName) {
 		h.mu.Lock()
-		h.sendErrorLocked(room, msg.SenderID, "Không tìm thấy yêu cầu mic của user này")
+		h.sendErrorLocked(room, msg.SenderID, "Không tìm thấy yêu cầu mic")
 		h.mu.Unlock()
 		return
 	}
-
-	log.Printf("[KTV] Host duyệt mic cho %s (%s) phòng %s", userID, userName, msg.RoomID)
-
-	// Broadcast cho toàn phòng biết ai đang giữ mic
+	log.Printf("[KTV] Host duyệt mic cho %s phòng %s", userID, msg.RoomID)
+	h.setClientRole(room, userID, model.RoleMic)
+	h.broadcastRoleUpdate(msg.RoomID, userID, model.RoleMic)
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "MIC_APPROVE",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
-		Payload:   mustMarshal(map[string]string{"userId": userID, "userName": userName}),
+		Type: "MIC_APPROVE", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
+		Payload: mustMarshal(map[string]string{"userId": userID, "userName": userName}),
 	}, "")
 }
 
@@ -253,16 +198,11 @@ func (h *Hub) handleMicReject(room *Room, msg Message, payload map[string]interf
 	if userID == "" {
 		return
 	}
-
 	room.KTV.RejectMic(userID)
-
 	log.Printf("[KTV] Host từ chối mic của %s phòng %s", userID, msg.RoomID)
-
-	// Chỉ thông báo riêng cho user bị từ chối
 	h.mu.RLock()
 	h.sendToUserLocked(room, userID, "MIC_REJECT", map[string]string{
-		"userId":  userID,
-		"message": "Host đã từ chối yêu cầu mic của bạn",
+		"userId": userID, "message": "Host đã từ chối yêu cầu mic của bạn",
 	})
 	h.mu.RUnlock()
 }
@@ -272,48 +212,78 @@ func (h *Hub) handleMicRelease(room *Room, msg Message) {
 	if prevUID == "" {
 		return
 	}
-
-	log.Printf("[KTV] Mic được tắt (trước đó: %s) phòng %s", prevUID, msg.RoomID)
-
-	// Broadcast cho toàn phòng
+	log.Printf("[KTV] Mic tắt (trước: %s) phòng %s", prevUID, msg.RoomID)
+	h.setClientRole(room, prevUID, model.RoleViewer)
+	h.broadcastRoleUpdate(msg.RoomID, prevUID, model.RoleViewer)
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "MIC_RELEASE",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
-		Payload:   mustMarshal(map[string]string{"prevUserId": prevUID}),
+		Type: "MIC_RELEASE", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
+		Payload: mustMarshal(map[string]string{"prevUserId": prevUID}),
 	}, "")
 }
 
 // ─── Gift ─────────────────────────────────────────────────────────────────────
 
 func (h *Hub) handleGiftSend(room *Room, msg Message, payload map[string]interface{}) {
-	gift := model.GiftEvent{
-		RoomID:       msg.RoomID,
-		FromUserID:   strVal(payload["fromUserId"]),
-		FromUserName: strVal(payload["fromUserName"]),
-		ToUserID:     strVal(payload["toUserId"]),
-		ToUserName:   strVal(payload["toUserName"]),
-		GiftType:     strVal(payload["giftType"]),
-		GiftEmoji:    strVal(payload["giftEmoji"]),
-		GiftName:     strVal(payload["giftName"]),
-		Quantity:     intVal(payload["quantity"], 1),
-		CreatedAt:    time.Now(),
-	}
+	giftType := strVal(payload["giftType"])
+	toUserID  := strVal(payload["toUserId"])
 
-	if gift.FromUserID == "" {
-		gift.FromUserID = msg.SenderID
-	}
-
-	if gift.ToUserID == "" || gift.GiftType == "" {
+	if toUserID == "" || giftType == "" {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Thông tin quà không hợp lệ")
 		h.mu.Unlock()
 		return
 	}
 
-	log.Printf("[KTV] %s tặng %s cho %s phòng %s",
-		gift.FromUserName, gift.GiftName, gift.ToUserName, msg.RoomID)
+	// Lấy giá trị quà từ catalog
+	giftCost := model.GiftCost[giftType]
+	if giftCost == 0 {
+		giftCost = 10 // fallback
+	}
+	quantity := intVal(payload["quantity"], 1)
+	totalScore := giftCost * quantity
+
+	gift := model.GiftEvent{
+		RoomID:       msg.RoomID,
+		FromUserID:   strVal(payload["fromUserId"]),
+		FromUserName: strVal(payload["fromUserName"]),
+		ToUserID:     toUserID,
+		ToUserName:   strVal(payload["toUserName"]),
+		GiftType:     giftType,
+		GiftEmoji:    strVal(payload["giftEmoji"]),
+		GiftName:     strVal(payload["giftName"]),
+		GiftCost:     giftCost,
+		Quantity:     quantity,
+		CreatedAt:    time.Now(),
+	}
+	if gift.FromUserID == "" {
+		gift.FromUserID = msg.SenderID
+	}
+
+	// ── Nếu đang PK và người nhận thuộc PK → cộng điểm quà ──
+	pkUpdated := room.KTV.AddGiftVote(toUserID, gift.FromUserID, totalScore)
+	if pkUpdated != nil {
+		gift.AddedToPK = true
+		log.Printf("[KTV] Quà %s (+%d điểm) cộng vào PK phòng %s", giftType, totalScore, msg.RoomID)
+
+		// Broadcast cập nhật điểm PK ngay lập tức
+		h.broadcastToRoom(msg.RoomID, Message{
+			Type: "PK_SCORE_UPDATE", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
+			Payload: mustMarshal(map[string]interface{}{
+				"challengerScore": pkUpdated.ChallengerScore,
+				"opponentScore":   pkUpdated.OpponentScore,
+				"challengerGiftScore": pkUpdated.ChallengerGiftScore,
+				"opponentGiftScore":   pkUpdated.OpponentGiftScore,
+				"fromUserId":   gift.FromUserID,
+				"fromUserName": gift.FromUserName,
+				"toUserId":     toUserID,
+				"giftEmoji":    gift.GiftEmoji,
+				"giftScore":    totalScore,
+			}),
+		}, "")
+	}
+
+	log.Printf("[KTV] %s tặng %s cho %s phòng %s (cost=%d addedToPK=%v)",
+		gift.FromUserName, gift.GiftName, gift.ToUserName, msg.RoomID, giftCost, gift.AddedToPK)
 
 	// Lưu DB bất đồng bộ
 	if h.KTVRepo != nil {
@@ -326,12 +296,9 @@ func (h *Hub) handleGiftSend(room *Room, msg Message, payload map[string]interfa
 		}(gift)
 	}
 
-	// Broadcast GIFT_BROADCAST cho toàn phòng (FE dùng để hiện animation)
+	// Broadcast animation quà cho toàn phòng
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "GIFT_BROADCAST",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
+		Type: "GIFT_BROADCAST", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
 		Payload: mustMarshal(map[string]interface{}{
 			"id":           gift.CreatedAt.UnixNano(),
 			"fromUserId":   gift.FromUserID,
@@ -341,7 +308,10 @@ func (h *Hub) handleGiftSend(room *Room, msg Message, payload map[string]interfa
 			"giftType":     gift.GiftType,
 			"giftEmoji":    gift.GiftEmoji,
 			"giftName":     gift.GiftName,
+			"giftCost":     gift.GiftCost,
 			"quantity":     gift.Quantity,
+			"addedToPK":    gift.AddedToPK,
+			"giftScore":    totalScore,
 			"timestamp":    gift.CreatedAt.UnixMilli(),
 		}),
 	}, "")
@@ -360,19 +330,17 @@ func (h *Hub) handlePKChallenge(room *Room, msg Message, payload map[string]inte
 		OpponentName:   strVal(payload["opponentName"]),
 		StartedAt:      time.Now(),
 		EndsAt:         time.UnixMilli(endsAtMs),
+		VotedUsers:     []string{},
 	}
-
 	if battle.ChallengerID == "" {
 		battle.ChallengerID = msg.SenderID
 	}
-
 	if battle.OpponentID == "" || battle.ChallengerID == battle.OpponentID {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Thách đấu không hợp lệ")
 		h.mu.Unlock()
 		return
 	}
-
 	if !room.KTV.StartPK(battle) {
 		h.mu.Lock()
 		h.sendErrorLocked(room, msg.SenderID, "Đang có trận PK khác diễn ra")
@@ -380,15 +348,10 @@ func (h *Hub) handlePKChallenge(room *Room, msg Message, payload map[string]inte
 		return
 	}
 
-	log.Printf("[KTV] PK bắt đầu: %s vs %s phòng %s",
-		battle.ChallengerName, battle.OpponentName, msg.RoomID)
+	log.Printf("[KTV] PK bắt đầu: %s vs %s phòng %s", battle.ChallengerName, battle.OpponentName, msg.RoomID)
 
-	// Broadcast cho toàn phòng
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "PK_CHALLENGE",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
+		Type: "PK_CHALLENGE", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
 		Payload: mustMarshal(map[string]interface{}{
 			"challengerId":   battle.ChallengerID,
 			"challengerName": battle.ChallengerName,
@@ -398,9 +361,9 @@ func (h *Hub) handlePKChallenge(room *Room, msg Message, payload map[string]inte
 		}),
 	}, "")
 
-	// Tự động kết thúc PK sau thời gian quy định
-	go func(roomID string, duration time.Duration) {
-		time.Sleep(duration)
+	// Auto kết thúc PK đúng giờ
+	go func(roomID string, dur time.Duration) {
+		time.Sleep(dur)
 		h.mu.RLock()
 		r, exists := h.Rooms[roomID]
 		h.mu.RUnlock()
@@ -413,38 +376,32 @@ func (h *Hub) handlePKChallenge(room *Room, msg Message, payload map[string]inte
 
 func (h *Hub) handlePKVote(room *Room, msg Message, payload map[string]interface{}) {
 	voterID := strVal(payload["voterId"])
-	side := strVal(payload["side"]) // "challenger" | "opponent"
-
+	side    := strVal(payload["side"])
 	if voterID == "" {
 		voterID = msg.SenderID
 	}
-
 	if side != "challenger" && side != "opponent" {
 		h.mu.Lock()
-		h.sendErrorLocked(room, msg.SenderID, "Side không hợp lệ (challenger/opponent)")
+		h.sendErrorLocked(room, msg.SenderID, "Side không hợp lệ")
 		h.mu.Unlock()
 		return
 	}
 
-	ok, battle := room.KTV.VotePK(voterID, side)
+	ok, battle := room.KTV.AddManualVote(voterID, side)
 	if !ok {
 		h.mu.Lock()
-		h.sendErrorLocked(room, msg.SenderID, "Bạn đã vote rồi hoặc không có trận PK nào")
+		h.sendErrorLocked(room, msg.SenderID, "Bạn đã vote rồi hoặc không có trận PK")
 		h.mu.Unlock()
 		return
 	}
 
-	// Broadcast kết quả vote cho toàn phòng
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "PK_VOTE",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
+		Type: "PK_VOTE", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
 		Payload: mustMarshal(map[string]interface{}{
 			"voterId":         voterID,
 			"side":            side,
-			"challengerVotes": battle.ChallengerVotes,
-			"opponentVotes":   battle.OpponentVotes,
+			"challengerScore": battle.ChallengerScore,
+			"opponentScore":   battle.OpponentScore,
 		}),
 	}, "")
 }
@@ -456,9 +413,8 @@ func (h *Hub) handlePKEnd(room *Room, msg Message) {
 	}
 
 	log.Printf("[KTV] PK kết thúc phòng %s | Winner: %s (%d vs %d)",
-		msg.RoomID, battle.WinnerName, battle.ChallengerVotes, battle.OpponentVotes)
+		msg.RoomID, battle.WinnerName, battle.ChallengerScore, battle.OpponentScore)
 
-	// Lưu DB bất đồng bộ
 	if h.KTVRepo != nil {
 		go func(b model.PKBattle) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -469,21 +425,22 @@ func (h *Hub) handlePKEnd(room *Room, msg Message) {
 		}(*battle)
 	}
 
-	// Broadcast kết quả cho toàn phòng
+	// Broadcast PK_RESULT — FE dùng để hiện banner winner 7 giây
 	h.broadcastToRoom(msg.RoomID, Message{
-		Type:      "PK_RESULT",
-		RoomID:    msg.RoomID,
-		SenderID:  "server",
-		Timestamp: nowMs(),
+		Type: "PK_RESULT", RoomID: msg.RoomID, SenderID: "server", Timestamp: nowMs(),
 		Payload: mustMarshal(map[string]interface{}{
-			"challengerId":    battle.ChallengerID,
-			"challengerName":  battle.ChallengerName,
-			"challengerVotes": battle.ChallengerVotes,
-			"opponentId":      battle.OpponentID,
-			"opponentName":    battle.OpponentName,
-			"opponentVotes":   battle.OpponentVotes,
-			"winnerId":        battle.WinnerID,
-			"winnerName":      battle.WinnerName,
+			"challengerId":        battle.ChallengerID,
+			"challengerName":      battle.ChallengerName,
+			"challengerScore":     battle.ChallengerScore,
+			"challengerGiftScore": battle.ChallengerGiftScore,
+			"challengerVoteCount": battle.ChallengerVoteCount,
+			"opponentId":          battle.OpponentID,
+			"opponentName":        battle.OpponentName,
+			"opponentScore":       battle.OpponentScore,
+			"opponentGiftScore":   battle.OpponentGiftScore,
+			"opponentVoteCount":   battle.OpponentVoteCount,
+			"winnerId":            battle.WinnerID,
+			"winnerName":          battle.WinnerName,
 		}),
 	}, "")
 }
@@ -491,32 +448,22 @@ func (h *Hub) handlePKEnd(room *Room, msg Message) {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 func strVal(v interface{}) string {
-	if v == nil {
-		return ""
-	}
+	if v == nil { return "" }
 	s, _ := v.(string)
 	return s
 }
 
 func intVal(v interface{}, fallback int) int {
-	if v == nil {
-		return fallback
-	}
+	if v == nil { return fallback }
 	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
+	case float64: return int(n)
+	case int:     return n
 	}
 	return fallback
 }
 
 func int64Val(v interface{}, fallback int64) int64 {
-	if v == nil {
-		return fallback
-	}
-	if n, ok := v.(float64); ok {
-		return int64(n)
-	}
+	if v == nil { return fallback }
+	if n, ok := v.(float64); ok { return int64(n) }
 	return fallback
 }
